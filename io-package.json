@@ -178,19 +178,6 @@
         "ru": "Обновлены требования совместимости, переводы интерфейса администратора и метаданные репозитория.",
         "uk": "Оновлено вимоги сумісності, переклади інтерфейсу адміністратора та метадані репозиторію.",
         "zh-cn": "更新了兼容性要求、管理界面翻译和代码仓库元数据。"
-      },
-      "0.6.24": {
-        "en": "Unified SDUI timetable and news VIS 2 widgets with preview images.",
-        "de": "Gemeinsame SDUI-VIS-2-Widgets fuer Stundenplan und Nachrichten mit Vorschaubildern.",
-        "es": "Widgets VIS 2 unificados de horarios y noticias de SDUI con imágenes de vista previa.",
-        "fr": "Widgets VIS 2 regroupant emplois du temps et actualités SDUI avec images d'aperçu.",
-        "it": "Widget VIS 2 unificati per orari e notizie SDUI con immagini di anteprima.",
-        "nl": "Gecombineerde VIS 2-widgets voor SDUI-roosters en nieuws met voorbeeldafbeeldingen.",
-        "pl": "Połączone widżety VIS 2 planu lekcji i wiadomości SDUI z obrazami podglądu.",
-        "pt": "Widgets VIS 2 unificados para horários e notícias SDUI com imagens de pré-visualização.",
-        "ru": "Объединённые виджеты VIS 2 для расписания и новостей SDUI с изображениями предпросмотра.",
-        "uk": "Об’єднані віджети VIS 2 для розкладу та новин SDUI із зображеннями попереднього перегляду.",
-        "zh-cn": "整合SDUI课程表和校园新闻的VIS 2小部件，包含预览图片。"
       }
     },
     "extIcon": "https://raw.githubusercontent.com/helfi9999/ioBroker.sdui/main/admin/sdui.png",
