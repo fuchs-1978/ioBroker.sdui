@@ -146,11 +146,20 @@ contains a file-store ID and filename, e.g.
 API to read it, not a public web URL. This also supports authorized MCP clients
 (such as an ioBroker MCP connector with file-read access) without exposing
 SDUI credentials or signed download URLs. The file store and command/result objects
-are administrator-only; downloaded files are created with ACL mode `0x600`.
-The download does not mark the news as read. Only one scratch PDF per instance is retained. The next successful download
-replaces it. A consumer should read the file completely (checking the status
-IDs) and delete it via the ioBroker file API after processing, before requesting
-another file. No archive is kept.
+are administrator-only; ACLs are applied to existing objects at startup and
+verified after updating them. New files are created with ACL mode `0x600`
+and checked before publishing the path. PDF downloads fail closed if these
+checks fail. MCP must run as an authorized administrator (not an anonymous
+session configured with administrator rights).
+The download does not mark the news as read. Only one scratch PDF per instance
+is retained, for at most 15 minutes while the adapter is running. The
+`expiresAt` field in the ready status indicates the deadline. The adapter
+automatically deletes the file at expiry and changes the matching status to
+`expired`; cleanup failures are retried. Any leftover scratch PDF is removed
+on restart, including after an interrupted process, and on normal shutdown.
+A consumer should read the file completely (checking the status IDs), then
+delete it via the ioBroker file API before requesting another file. No
+archive is kept. If the consumer has already removed it, expiry is harmless.
 
 Only news from the current verified first feed page is supported. Download
 references are obtained afresh and never stored or logged. HTTPS hosts are
