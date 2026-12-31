@@ -2,7 +2,8 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { requirePdfDownloadsEnabled, parseCommand, getReferences, downloadPdf, savePdfScratch } = require('../lib/pdf-download');
+const { requirePdfDownloadsEnabled, parseCommand, getReferences, downloadPdf } = require('../lib/pdf-download');
+const { savePdfScratch, PdfScratch, ensurePrivatePdfObjects, PDF_RETENTION_MS, CLEANUP_RETRY_MS } = require('../lib/pdf-storage');
 const pdf = Buffer.from('%PDF-1.7\nminimal test fixture\n%%EOF');
 const ref = 'https://api.sdui.app/v1/files/1';
 const mock = (body = pdf, headers = { 'content-type': 'application/pdf' }) =>
@@ -81,25 +82,168 @@ test('sanitizes network failures and honors timeout', async () => {
   })}), {code:'timeout'});
 });
 
-test('scratch storage replaces the previous file and creates a private per-instance file', async () => {
+const privateFileAcl = {
+  owner:'system.user.admin', ownerGroup:'system.group.administrator', permissions:0x600
+};
+
+function storageMock() {
   const calls = [];
+  let file = null;
+  let status = '{}';
+  let failDelete = false;
+  const objects = new Map([
+    ['attachments',{type:'meta', acl:{owner:'system.user.other',ownerGroup:'system.group.users',object:0x666}}],
+    ['news.downloadPdf',{type:'state',acl:{owner:'system.user.other',ownerGroup:'system.group.users',object:0x666,state:0x666}}],
+    ['news.downloadStatus',{type:'state',acl:{owner:'system.user.other',ownerGroup:'system.group.users',object:0x666,state:0x666}}]
+  ]);
   const adapter = {
-    namespace: 'sdui.1',
-    fileExistsAsync: async (...args) => { calls.push(['exists', ...args]); return true; },
-    unlinkAsync: async (...args) => { calls.push(['unlink', ...args]); },
-    writeFileAsync: async (...args) => { calls.push(['write', ...args]); }
+    namespace:'sdui.1',
+    log:{warn:()=>{}},
+    extendObjectAsync:async (id, def) => {
+      const current = objects.get(id) || {};
+      objects.set(id,{...current,...def,acl:{...current.acl,...def.acl}});
+    },
+    getObjectAsync:async id => objects.get(id),
+    fileExistsAsync:async (...args) => {calls.push(['exists',...args]); return file !== null;},
+    unlinkAsync:async (...args) => {
+      calls.push(['unlink',...args]);
+      if (failDelete) throw Error('cannot delete');
+      file=null;
+    },
+    writeFileAsync:async (...args) => {
+      calls.push(['write',...args]);
+      file={file:'current.pdf', isDir:false, acl:{...privateFileAcl}};
+    },
+    readDirAsync:async (...args) => {
+      calls.push(['list',...args]);
+      return file ? [file] : [];
+    },
+    getStateAsync:async () => ({val:status}),
+    setStateAsync:async (_id, state) => {status=state.val;}
   };
-  assert.equal(await savePdfScratch(adapter, pdf), 'sdui.1.attachments/current.pdf');
-  assert.deepEqual(calls, [
+  return {
+    adapter,calls,objects,
+    setFile(val){file=val;},getFile(){return file;},
+    setStatus(val){status=JSON.stringify(val);},getStatus(){return JSON.parse(status);},
+    failDelete(val){failDelete=val;}
+  };
+}
+
+function fakeClock() {
+  let now=Date.parse('2026-01-01T00:00:00Z');
+  const timers=[];
+  return {
+    now:()=>now, timers,
+    setTimer(fn,delay){const timer={fn,delay,cancelled:false}; timers.push(timer); return timer;},
+    clearTimer(timer){timer.cancelled=true;},
+    advance(ms){now+=ms;},
+    async fire(timer){await timer.fn();}
+  };
+}
+
+test('scratch storage replaces the previous file and checks the private per-instance file ACL', async () => {
+  const mock=storageMock();
+  mock.setFile({file:'current.pdf',isDir:false,acl:{permissions:0x644}});
+  assert.equal(await savePdfScratch(mock.adapter,pdf),'sdui.1.attachments/current.pdf');
+  assert.deepEqual(mock.calls,[
     ['exists','sdui.1.attachments','current.pdf'],
     ['unlink','sdui.1.attachments','current.pdf'],
     ['write','sdui.1.attachments','current.pdf',pdf,{
       mode:0x600,user:'system.user.admin',group:'system.group.administrator',mimeType:'application/pdf'
-    }]
+    }],
+    ['list','sdui.1.attachments','']
   ]);
-  adapter.unlinkAsync = async () => { throw Error('cannot delete'); };
-  adapter.writeFileAsync = async () => assert.fail('must not proceed after failed cleanup');
-  await assert.rejects(savePdfScratch(adapter,pdf), /cannot delete/);
+  mock.failDelete(true);
+  mock.adapter.writeFileAsync=async()=>assert.fail('must not proceed after failed cleanup');
+  await assert.rejects(savePdfScratch(mock.adapter,pdf),/cannot delete/);
+});
+
+test('wrong persisted file ACL is rejected and the file removed before returning a path', async () => {
+  const mock=storageMock();
+  mock.adapter.writeFileAsync=async()=>mock.setFile({file:'current.pdf',isDir:false,acl:{...privateFileAcl,permissions:0x644}});
+  await assert.rejects(savePdfScratch(mock.adapter,pdf),{code:'private_acl_failed'});
+  assert.equal(mock.getFile(),null);
+});
+
+test('existing permissive object ACLs are migrated and read back; stale PDF is removed at startup', async () => {
+  const mock=storageMock();
+  const clock=fakeClock();
+  mock.setFile({file:'current.pdf',isDir:false,acl:{permissions:0x644}});
+  const scratch=new PdfScratch(mock.adapter,clock);
+  await scratch.initialize();
+  for (const [id,obj] of mock.objects) {
+    assert.equal(obj.acl.owner,'system.user.admin');
+    assert.equal(obj.acl.ownerGroup,'system.group.administrator');
+    assert.equal(obj.acl.object,0x600);
+    if(id.startsWith('news.')) assert.equal(obj.acl.state,0x600);
+  }
+  assert.equal(mock.getFile(),null);
+  mock.adapter.extendObjectAsync=async()=>{};
+  mock.objects.get('news.downloadPdf').acl.state=0x666;
+  await assert.rejects(ensurePrivatePdfObjects(mock.adapter),{code:'private_acl_failed'});
+});
+
+test('15-minute automatic cleanup removes file and expires matching status', async () => {
+  const mock=storageMock(), clock=fakeClock();
+  const scratch=new PdfScratch(mock.adapter,clock);
+  const command={newsId:'1',attachmentId:'2'};
+  await scratch.initialize();
+  const result=await scratch.save(pdf,command);
+  mock.setStatus({...command,status:'ready',...result});
+  assert.equal(PDF_RETENTION_MS,900000);
+  assert.equal(clock.timers[0].delay,PDF_RETENTION_MS);
+  assert.equal(Date.parse(result.expiresAt),clock.now()+PDF_RETENTION_MS);
+  assert.notEqual(mock.getFile(),null);
+  clock.advance(PDF_RETENTION_MS);
+  await clock.fire(clock.timers[0]);
+  assert.equal(mock.getFile(),null);
+  assert.deepEqual(mock.getStatus(),{...command,status:'expired',expiresAt:result.expiresAt});
+});
+
+test('a late expiry from a previous download cannot remove the replacement file', async () => {
+  const mock=storageMock(),clock=fakeClock();
+  const scratch=new PdfScratch(mock.adapter,clock);
+  await scratch.initialize();
+  const one={newsId:'1',attachmentId:'2'},two={newsId:'1',attachmentId:'3'};
+  await scratch.save(pdf,one);
+  const old=clock.timers[0];
+  clock.advance(1000);
+  const result=await scratch.save(pdf,two);
+  mock.setStatus({...two,status:'ready',...result});
+  assert.equal(old.cancelled,true);
+  await clock.fire(old); // Simulate callback already queued despite cancellation.
+  assert.notEqual(mock.getFile(),null);
+  assert.equal(mock.getStatus().attachmentId,'3');
+  await clock.fire(clock.timers[1]);
+  assert.equal(mock.getFile(),null);
+  assert.equal(mock.getStatus().status,'expired');
+});
+
+test('already deleted file is harmless; cleanup retries after transient failure, and shutdown removes scratch', async () => {
+  const mock=storageMock(),clock=fakeClock();
+  const scratch=new PdfScratch(mock.adapter,clock);
+  await scratch.initialize();
+  const command={newsId:'1',attachmentId:'2'};
+  let result=await scratch.save(pdf,command);
+  mock.setStatus({...command,status:'ready',...result});
+  mock.failDelete(true);
+  await clock.fire(clock.timers[0]);
+  assert.notEqual(mock.getFile(),null);
+  assert.equal(clock.timers[1].delay,CLEANUP_RETRY_MS);
+  mock.failDelete(false);
+  await clock.fire(clock.timers[1]);
+  assert.equal(mock.getFile(),null);
+  assert.equal(mock.getStatus().status,'expired');
+  result=await scratch.save(pdf,command);
+  mock.setStatus({...command,status:'ready',...result});
+  mock.setFile(null); // Consumer already cleaned up.
+  await clock.fire(clock.timers[2]);
+  assert.equal(mock.getStatus().status,'expired');
+  await scratch.save(pdf,command);
+  await scratch.stop();
+  assert.equal(mock.getFile(),null);
+  assert.equal(clock.timers[3].cancelled,true);
+  await assert.rejects(scratch.save(pdf,command),{code:'download_stopped'});
 });
 
 test('blocked origin diagnostic excludes path, query, credentials and fragment', async () => {
