@@ -495,6 +495,7 @@ class Sdui extends utils.Adapter {
     if (this.pdfDownloadRunning || this.stopping) return;
     this.pdfDownloadRunning = true;
     let command;
+    const blockedOrigins = [];
     try {
       await this.setStateAsync('news.downloadPdf', {val: '', ack: true});
       command = parseCommand(value);
@@ -515,6 +516,11 @@ class Sdui extends utils.Adapter {
             break;
           } catch (error) {
             lastError = error;
+            if (error instanceof DownloadError && error.code === 'unverified_download_origin' &&
+                error.diagnostic && blockedOrigins.length < 6 &&
+                !blockedOrigins.some(item => JSON.stringify(item) === JSON.stringify(error.diagnostic))) {
+              blockedOrigins.push(error.diagnostic);
+            }
             if (error instanceof DownloadError && error.code === 'unauthorized') {
               unauthorized = true;
               break;
@@ -536,7 +542,8 @@ class Sdui extends utils.Adapter {
         try {
           await this.setStateAsync('news.downloadStatus', {val: JSON.stringify({
             ...command, status: 'error',
-            code: error instanceof DownloadError ? error.code : 'download_or_storage_failed'
+            code: error instanceof DownloadError ? error.code : 'download_or_storage_failed',
+            ...(blockedOrigins.length ? {blockedOrigins} : {})
           }), ack: true});
         } catch { this.log.warn('SDUI PDF download status could not be saved'); }
       }
