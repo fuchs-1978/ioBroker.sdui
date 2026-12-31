@@ -101,3 +101,25 @@ test('scratch storage replaces the previous file and creates a private per-insta
   adapter.writeFileAsync = async () => assert.fail('must not proceed after failed cleanup');
   await assert.rejects(savePdfScratch(adapter,pdf), /cannot delete/);
 });
+
+test('blocked origin diagnostic excludes path, query, credentials and fragment', async () => {
+  const neverFetch = () => assert.fail('unverified destinations must not be fetched');
+  await assert.rejects(downloadPdf('https://files.example.test/private?token=SECRET#fragment', 'secret', {fetchImpl:neverFetch}), e => {
+    assert.equal(e.code,'unverified_download_origin');
+    assert.deepEqual(e.diagnostic,{stage:'reference',reason:'origin_not_allowlisted',origin:'https://files.example.test'});
+    assert.equal(JSON.stringify(e).includes('SECRET'),false);
+    return true;
+  });
+  await assert.rejects(downloadPdf('https://user:password@files.example.test/private', 'secret', {fetchImpl:neverFetch}), e => {
+    assert.deepEqual(e.diagnostic,{stage:'reference',reason:'embedded_credentials'});
+    return true;
+  });
+  await assert.rejects(downloadPdf('https://api.sdui.app/private?secret=x', 'secret', {fetchImpl:neverFetch}), e => {
+    assert.deepEqual(e.diagnostic,{stage:'reference',reason:'api_path_not_allowlisted',origin:'https://api.sdui.app'});
+    return true;
+  });
+  await assert.rejects(downloadPdf(ref,'secret',{fetchImpl:async()=>new Response(null,{status:302,headers:{location:'https://cdn.example.test/path?secret=x'}})}), e => {
+    assert.deepEqual(e.diagnostic,{stage:'redirect',reason:'origin_not_allowlisted',origin:'https://cdn.example.test'});
+    return true;
+  });
+});
