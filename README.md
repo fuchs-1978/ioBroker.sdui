@@ -223,3 +223,30 @@ Developer instructions are available in [DEVELOPMENT.md](DEVELOPMENT.md).
 Copyright (c) 2026 helfi9999 helfi9999@gmail.com
 
 MIT License. See [LICENSE](LICENSE).
+
+### Download a news PDF (experimental)
+
+Only an explicit request downloads a PDF; news polling continues to expose
+attachment metadata only. As an ioBroker administrator, write the following JSON
+to `sdui.0.news.downloadPdf` with `ack=false` (replace the example IDs with IDs
+from `news.items`):
+
+```json
+{"newsId":"123","attachmentId":"456"}
+```
+
+Wait for `sdui.0.news.downloadStatus` to report `status: "ready"`. Its `path`
+contains a file-store ID and filename, e.g.
+`sdui.0.attachments/current.pdf`. Use the ioBroker file
+API to read it, not a public web URL. The file store and command/result objects
+are administrator-only; downloaded files are created with ACL mode `0x600`.
+The download does not mark the news as read. Only one scratch PDF per instance is retained. The next successful download
+replaces it. A consumer should read the file completely (checking the status
+IDs) and delete it via the ioBroker file API after processing, before requesting
+another file. No archive is kept.
+
+Only news from the current verified first feed page is supported. Download
+references are obtained afresh and never stored or logged. HTTPS hosts are
+restricted to explicitly allowlisted SDUI origins; authentication is sent only
+to the SDUI API. Other origins fail closed pending live API verification.
+The maximum PDF size is 64 MiB. No external storage or cloud uploads are enabled.
