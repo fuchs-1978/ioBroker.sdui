@@ -543,7 +543,9 @@ class Sdui extends utils.Adapter {
           await this.setStateAsync('news.downloadStatus', {val: JSON.stringify({
             ...command, status: 'error',
             code: error instanceof DownloadError ? error.code : 'download_or_storage_failed',
-            ...(blockedOrigins.length ? {blockedOrigins} : {})
+            ...(blockedOrigins.length ? {blockedOrigins} : {}),
+            ...(error instanceof DownloadError && error.code === 'http_error' && error.diagnostic
+              ? {httpError: error.diagnostic} : {})
           }), ack: true});
         } catch { this.log.warn('SDUI PDF download status could not be saved'); }
       }
