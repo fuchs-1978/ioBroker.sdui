@@ -7,11 +7,9 @@ const { simpleLessons } = require('./lib/simple-json');
 const { weekSchedule, renderWeekGrid, renderWeekNavigator } = require('./lib/week-grid');
 const { normalizeHolidays, renderHolidayHtml, daysBetween } = require('./lib/holidays');
 const { normalizeNews, parseSeenIds } = require('./lib/news');
-const { DownloadError, requirePdfDownloadsEnabled, parseCommand, getReferences, downloadPdf, savePdfScratch } = require('./lib/pdf-download');
+const { DownloadError, requirePdfDownloadsEnabled, parseCommand, getReferences, downloadPdf } = require('./lib/pdf-download');
 
-const PRIVATE_ACL = {
-  owner: 'system.user.admin', ownerGroup: 'system.group.administrator', object: 0x600
-};
+const { PdfScratch } = require('./lib/pdf-storage');
 const {updateObjectName} = require('./lib/object-names');
 
 class Sdui extends utils.Adapter {
@@ -20,6 +18,8 @@ class Sdui extends utils.Adapter {
     this.pollTimer = null;
     this.pollRunning = false;
     this.pdfDownloadRunning = false;
+    this.pdfAccessReady = false;
+    this.pdfScratch = new PdfScratch(this);
     this.accessToken = '';
     this.expiresAt = 0;
     this.stopping = false;
@@ -143,12 +143,19 @@ class Sdui extends utils.Adapter {
     await this.subscribeStatesAsync("control.refresh");
     await this.subscribeStatesAsync('news.markRead');
     await this.subscribeStatesAsync('news.markAllRead');
-    await this.subscribeStatesAsync('news.downloadPdf');
-    await this.setStateAsync('news.downloadPdf', {val: '', ack: true});
-    await this.setStateAsync('news.downloadStatus', {
-      val: this.config.downloadNewsPdfs === true ? '{}' : JSON.stringify({status: 'disabled'}),
-      ack: true
-    });
+    try {
+      await this.pdfScratch.initialize();
+      await this.setStateAsync('news.downloadPdf', {val: '', ack: true});
+      await this.setStateAsync('news.downloadStatus', {
+        val: this.config.downloadNewsPdfs === true ? '{}' : JSON.stringify({status: 'disabled'}),
+        ack: true
+      });
+      this.pdfAccessReady = true;
+      await this.subscribeStatesAsync('news.downloadPdf');
+    } catch {
+      this.pdfAccessReady = false;
+      this.log.warn('SDUI PDF downloads unavailable: private storage initialization failed');
+    }
     await this.setStateAsync('info.connection', {val: false, ack: true});
     if (!/^\d+$/.test(String(this.config.userId || '').trim()) ||
         !String(this.config.identifier || '').trim() ||
@@ -254,20 +261,6 @@ class Sdui extends utils.Adapter {
       common: {name: 'Mark all loaded SDUI news read', type: 'boolean', role: 'button', read: false, write: true, def: false},
       native: {}
     });
-    // Use the per-instance ioBroker file store, not a public HTTP directory.
-    await this.setObjectNotExistsAsync('attachments', {
-      type: 'meta', common: {name: 'Private SDUI PDF attachments', type: 'meta.folder'},
-      native: {}, acl: {...PRIVATE_ACL}
-    });
-    for (const [id, name, write] of [
-      ['news.downloadPdf', 'Download PDF by news and attachment ID (JSON)', true],
-      ['news.downloadStatus', 'PDF download result (JSON)', false]
-    ]) {
-      await this.setObjectNotExistsAsync(id, {
-        type: 'state', common: {name, type: 'string', role: 'json', read: true, write},
-        native: {}, acl: {...PRIVATE_ACL, state: 0x600}
-      });
-    }
     for (const [id, [name, type, role, def]] of Object.entries(states)) {
       const existing = await this.getObjectAsync(id);
 
@@ -492,7 +485,7 @@ class Sdui extends utils.Adapter {
 
   async handlePdfDownload(value) {
     // One explicit request at a time; ordinary polling does not download files.
-    if (this.pdfDownloadRunning || this.stopping) return;
+    if (this.pdfDownloadRunning || this.stopping || !this.pdfAccessReady) return;
     this.pdfDownloadRunning = true;
     let command;
     const blockedOrigins = [];
@@ -532,9 +525,10 @@ class Sdui extends utils.Adapter {
       }
       if (!pdf) throw lastError || new DownloadError('download_failed');
       if (this.stopping) return;
-      const path = await savePdfScratch(this, pdf);
+      const {path, expiresAt} = await this.pdfScratch.save(pdf, command);
+      if (this.stopping) return;
       await this.setStateAsync('news.downloadStatus', {val: JSON.stringify({
-        ...command, status: 'ready', path, size: pdf.length
+        ...command, status: 'ready', path, size: pdf.length, expiresAt
       }), ack: true});
     } catch (error) {
       // Neither errors nor states may contain sensitive URLs or credentials.
@@ -766,12 +760,16 @@ class Sdui extends utils.Adapter {
       }
     }
   }
-  onUnload(callback) {
+  async onUnload(callback) {
     this.stopping = true;
+    this.pdfAccessReady = false;
     try {
       if (this.pollTimer) this.clearTimeout(this.pollTimer);
       this.accessToken = '';
       this.expiresAt = 0;
+      await this.pdfScratch.stop();
+    } catch {
+      this.log.warn('SDUI PDF scratch cleanup on shutdown failed; will retry on next startup');
     } finally { callback(); }
   }
 }
