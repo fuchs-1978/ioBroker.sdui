@@ -154,8 +154,9 @@ another file. No archive is kept.
 
 Only news from the current verified first feed page is supported. Download
 references are obtained afresh and never stored or logged. HTTPS hosts are
-restricted to explicitly allowlisted SDUI origins; authentication is sent only
-to the SDUI API. Other origins fail closed pending live API verification. The
+restricted to explicitly allowlisted origins (including the verified OVH storage
+origin `https://s3.de.io.cloud.ovh.net`); authentication is sent only to the SDUI
+API, never to the shared storage server. Other origins fail closed pending live API verification. The
 admin-only error status may report blocked HTTPS origins and the rejection reason
 for diagnosis; it never includes paths, query strings, credentials or signed links.
 The maximum PDF size is 64 MiB. No external storage or cloud uploads are enabled.
