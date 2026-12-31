@@ -123,3 +123,24 @@ test('blocked origin diagnostic excludes path, query, credentials and fragment',
     return true;
   });
 });
+
+test('verified OVH storage URL works without bearer or arbitrary OVH host access', async () => {
+  const origin = 'https://s3.de.io.cloud.ovh.net';
+  const address = origin + '/bucket/file.pdf?signature=synthetic';
+  const result = await downloadPdf(address,'private-token',{fetchImpl:async(url, opts)=>{
+    assert.equal(url,address);
+    assert.equal(opts.headers.Authorization,undefined);
+    assert.equal(opts.redirect,'manual');
+    return mock(pdf,{'content-type':'binary/octet-stream'});
+  }});
+  assert.deepEqual(result,pdf);
+  await assert.rejects(downloadPdf('https://other.de.io.cloud.ovh.net/file','secret',{
+    fetchImpl:()=>assert.fail('unverified origin')
+  }), {code:'unverified_download_origin'});
+  let calls=0;
+  await assert.rejects(downloadPdf(address,'secret',{fetchImpl:async()=>{
+    calls++;
+    return new Response(null,{status:302,headers:{location:ref}});
+  }}), {code:'unverified_download_origin'});
+  assert.equal(calls,1);
+});
