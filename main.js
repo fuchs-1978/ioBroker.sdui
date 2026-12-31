@@ -7,7 +7,7 @@ const { simpleLessons } = require('./lib/simple-json');
 const { weekSchedule, renderWeekGrid, renderWeekNavigator } = require('./lib/week-grid');
 const { normalizeHolidays, renderHolidayHtml, daysBetween } = require('./lib/holidays');
 const { normalizeNews, parseSeenIds } = require('./lib/news');
-const { DownloadError, parseCommand, getReferences, downloadPdf, savePdfScratch } = require('./lib/pdf-download');
+const { DownloadError, requirePdfDownloadsEnabled, parseCommand, getReferences, downloadPdf, savePdfScratch } = require('./lib/pdf-download');
 
 const PRIVATE_ACL = {
   owner: 'system.user.admin', ownerGroup: 'system.group.administrator', object: 0x600
@@ -145,7 +145,10 @@ class Sdui extends utils.Adapter {
     await this.subscribeStatesAsync('news.markAllRead');
     await this.subscribeStatesAsync('news.downloadPdf');
     await this.setStateAsync('news.downloadPdf', {val: '', ack: true});
-    await this.setStateAsync('news.downloadStatus', {val: '{}', ack: true});
+    await this.setStateAsync('news.downloadStatus', {
+      val: this.config.downloadNewsPdfs === true ? '{}' : JSON.stringify({status: 'disabled'}),
+      ack: true
+    });
     await this.setStateAsync('info.connection', {val: false, ack: true});
     if (!/^\d+$/.test(String(this.config.userId || '').trim()) ||
         !String(this.config.identifier || '').trim() ||
@@ -495,6 +498,7 @@ class Sdui extends utils.Adapter {
     try {
       await this.setStateAsync('news.downloadPdf', {val: '', ack: true});
       command = parseCommand(value);
+      requirePdfDownloadsEnabled(this.config);
       await this.setStateAsync('news.downloadStatus', {val: JSON.stringify({
         ...command, status: 'downloading'
       }), ack: true});
