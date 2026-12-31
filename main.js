@@ -7,6 +7,11 @@ const { simpleLessons } = require('./lib/simple-json');
 const { weekSchedule, renderWeekGrid, renderWeekNavigator } = require('./lib/week-grid');
 const { normalizeHolidays, renderHolidayHtml, daysBetween } = require('./lib/holidays');
 const { normalizeNews, parseSeenIds } = require('./lib/news');
+const { DownloadError, parseCommand, getReferences, downloadPdf, savePdfScratch } = require('./lib/pdf-download');
+
+const PRIVATE_ACL = {
+  owner: 'system.user.admin', ownerGroup: 'system.group.administrator', object: 0x600
+};
 const {updateObjectName} = require('./lib/object-names');
 
 class Sdui extends utils.Adapter {
@@ -14,6 +19,7 @@ class Sdui extends utils.Adapter {
     super({...options, name: 'sdui'});
     this.pollTimer = null;
     this.pollRunning = false;
+    this.pdfDownloadRunning = false;
     this.accessToken = '';
     this.expiresAt = 0;
     this.stopping = false;
@@ -103,6 +109,10 @@ class Sdui extends utils.Adapter {
 
   async onStateChange(id, state) {
     if (!state || state.ack || this.stopping) return;
+    if (id === `${this.namespace}.news.downloadPdf`) {
+      await this.handlePdfDownload(state.val);
+      return;
+    }
     if (id === `${this.namespace}.news.markRead`) {
       const newsId = String(state.val || '').trim();
       if (newsId) await this.markNewsRead(newsId);
@@ -133,6 +143,9 @@ class Sdui extends utils.Adapter {
     await this.subscribeStatesAsync("control.refresh");
     await this.subscribeStatesAsync('news.markRead');
     await this.subscribeStatesAsync('news.markAllRead');
+    await this.subscribeStatesAsync('news.downloadPdf');
+    await this.setStateAsync('news.downloadPdf', {val: '', ack: true});
+    await this.setStateAsync('news.downloadStatus', {val: '{}', ack: true});
     await this.setStateAsync('info.connection', {val: false, ack: true});
     if (!/^\d+$/.test(String(this.config.userId || '').trim()) ||
         !String(this.config.identifier || '').trim() ||
@@ -238,6 +251,20 @@ class Sdui extends utils.Adapter {
       common: {name: 'Mark all loaded SDUI news read', type: 'boolean', role: 'button', read: false, write: true, def: false},
       native: {}
     });
+    // Use the per-instance ioBroker file store, not a public HTTP directory.
+    await this.setObjectNotExistsAsync('attachments', {
+      type: 'meta', common: {name: 'Private SDUI PDF attachments', type: 'meta.folder'},
+      native: {}, acl: {...PRIVATE_ACL}
+    });
+    for (const [id, name, write] of [
+      ['news.downloadPdf', 'Download PDF by news and attachment ID (JSON)', true],
+      ['news.downloadStatus', 'PDF download result (JSON)', false]
+    ]) {
+      await this.setObjectNotExistsAsync(id, {
+        type: 'state', common: {name, type: 'string', role: 'json', read: true, write},
+        native: {}, acl: {...PRIVATE_ACL, state: 0x600}
+      });
+    }
     for (const [id, [name, type, role, def]] of Object.entries(states)) {
       const existing = await this.getObjectAsync(id);
 
@@ -440,25 +467,84 @@ class Sdui extends utils.Adapter {
     await this.setStateAsync('news.unread', {val: 0, ack: true});
   }
 
+  async fetchNewsFeed() {
+    const userId = String(this.newsUserId || '').trim();
+    if (!/^\d+$/.test(userId)) throw new Error('Missing valid SDUI user ID');
+    // Only page 1 is verified. Pagination can be added after API testing.
+    const url = new URL(`https://api.sdui.app/v1/users/${userId}/feed/news`);
+    url.searchParams.set('page', '1');
+    url.searchParams.set('search', '');
+    const payload = await this.timetableRequest(url.toString());
+    if (payload?.status !== 'SUCCESS' || !Array.isArray(payload.data)) {
+      this.log.warn('SDUI news response structure: ' + JSON.stringify({
+        fields: payload && typeof payload === 'object' ? Object.keys(payload) : [],
+        metaStatus: payload?.meta?.status ?? null,
+        dataIsArray: Array.isArray(payload?.data),
+        dataType: typeof payload?.data
+      }));
+      throw new Error('Unexpected SDUI news response');
+    }
+    return payload;
+  }
+
+  async handlePdfDownload(value) {
+    // One explicit request at a time; ordinary polling does not download files.
+    if (this.pdfDownloadRunning || this.stopping) return;
+    this.pdfDownloadRunning = true;
+    let command;
+    try {
+      await this.setStateAsync('news.downloadPdf', {val: '', ack: true});
+      command = parseCommand(value);
+      await this.setStateAsync('news.downloadStatus', {val: JSON.stringify({
+        ...command, status: 'downloading'
+      }), ack: true});
+      let pdf;
+      let lastError;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const payload = await this.fetchNewsFeed();
+        const refs = getReferences(payload.data, command);
+        let unauthorized = false;
+        for (const reference of refs) {
+          if (this.stopping) return;
+          try {
+            pdf = await downloadPdf(reference, this.accessToken);
+            break;
+          } catch (error) {
+            lastError = error;
+            if (error instanceof DownloadError && error.code === 'unauthorized') {
+              unauthorized = true;
+              break;
+            }
+          }
+        }
+        if (pdf || !unauthorized || attempt !== 0) break;
+        await this.ensureLogin(true);
+      }
+      if (!pdf) throw lastError || new DownloadError('download_failed');
+      if (this.stopping) return;
+      const path = await savePdfScratch(this, pdf);
+      await this.setStateAsync('news.downloadStatus', {val: JSON.stringify({
+        ...command, status: 'ready', path, size: pdf.length
+      }), ack: true});
+    } catch (error) {
+      // Neither errors nor states may contain sensitive URLs or credentials.
+      if (!this.stopping) {
+        try {
+          await this.setStateAsync('news.downloadStatus', {val: JSON.stringify({
+            ...command, status: 'error',
+            code: error instanceof DownloadError ? error.code : 'download_or_storage_failed'
+          }), ack: true});
+        } catch { this.log.warn('SDUI PDF download status could not be saved'); }
+      }
+    } finally {
+      this.pdfDownloadRunning = false;
+    }
+  }
+
   async refreshNews() {
     if (this.stopping) return;
     try {
-      const userId = String(this.newsUserId || '').trim();
-      if (!/^\d+$/.test(userId)) throw new Error('Missing valid SDUI user ID');
-      // Only page 1 is verified. Pagination can be added after API testing.
-      const url = new URL(`https://api.sdui.app/v1/users/${userId}/feed/news`);
-      url.searchParams.set('page', '1');
-      url.searchParams.set('search', '');
-      const payload = await this.timetableRequest(url.toString());
-      if (payload?.status !== 'SUCCESS' || !Array.isArray(payload.data)) {
-        this.log.warn('SDUI news response structure: ' + JSON.stringify({
-          fields: payload && typeof payload === 'object' ? Object.keys(payload) : [],
-          metaStatus: payload?.meta?.status ?? null,
-          dataIsArray: Array.isArray(payload?.data),
-          dataType: typeof payload?.data
-        }));
-        throw new Error('Unexpected SDUI news response');
-      }
+      const payload = await this.fetchNewsFeed();
       const items = normalizeNews(payload.data);
       const initialized = (await this.getStateAsync('news.initialized'))?.val === true;
       const seen = parseSeenIds((await this.getStateAsync('news.seenIds'))?.val);
