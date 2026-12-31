@@ -2,7 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { parseCommand, getReferences, downloadPdf, savePdfScratch } = require('../lib/pdf-download');
+const { requirePdfDownloadsEnabled, parseCommand, getReferences, downloadPdf, savePdfScratch } = require('../lib/pdf-download');
 const pdf = Buffer.from('%PDF-1.7\nminimal test fixture\n%%EOF');
 const ref = 'https://api.sdui.app/v1/files/1';
 const mock = (body = pdf, headers = { 'content-type': 'application/pdf' }) =>
@@ -11,6 +11,13 @@ const entry = { id: 1, attachments: [
   { id: 2, name: 'notice.pdf', meta: { download_uri: ref, temp_uri: 'https://sdui.app/file?private=test' } },
   { id: 3, name: 'image.png', meta: { download_uri: ref } }
 ] };
+
+test('PDF downloads require explicit per-instance opt-in', () => {
+  for (const config of [undefined, {}, {downloadNewsPdfs:false}, {downloadNewsPdfs:'true'}]) {
+    assert.throws(() => requirePdfDownloadsEnabled(config), {code:'download_disabled'});
+  }
+  assert.doesNotThrow(() => requirePdfDownloadsEnabled({downloadNewsPdfs:true}));
+});
 
 test('only numeric IDs and bounded input are accepted', () => {
   assert.deepEqual(parseCommand('{"newsId":"1","attachmentId":"2"}'), {newsId:'1', attachmentId:'2'});
